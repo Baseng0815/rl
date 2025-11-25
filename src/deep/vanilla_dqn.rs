@@ -1,12 +1,10 @@
 use crate::Agent;
 use burn::{
-    Tensor,
-    backend::Wgpu,
-    prelude::Backend,
-    tensor::{Int, TensorData, ops::FloatTensor},
+    backend::{wgpu::{self, graphics::OpenGl}, Wgpu}, prelude::Backend, tensor::{ops::FloatTensor, Float, Int, TensorData}, Tensor
 };
 use numpy::{
-    IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods,
+    IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
+    PyUntypedArrayMethods,
     ndarray::{Array1, ArrayBase, ArrayViewD, Axis},
 };
 use pyo3::{pyclass, pymethods};
@@ -43,7 +41,10 @@ impl<B: Backend> Agent<B> for VanillaDQNAgent<B> {
         terminates: numpy::PyReadonlyArray1<bool>,
         next_obs: numpy::PyReadonlyArray2<'_, f32>,
     ) -> pyo3::PyResult<()> {
-        // let obs_data = Tensor::from_floats(floats, device);
+        let obs_data = obs.as_array().iter().copied().collect();
+        let obs_data = TensorData::new(obs_data, [obs.shape()[0], obs.shape()[1]]);
+        let obs_tensor = Tensor::<B, 2>::from_data(obs_data, device);
+        eprintln!("obs_tensor = {:#?}", obs_tensor);
         // let shape = obs.shape().to_vec();
 
         Ok(())
@@ -79,6 +80,7 @@ impl VanillaDQNAgentWrapper {
     #[new]
     pub fn new() -> Self {
         let device = Default::default();
+        wgpu::init_setup::<OpenGl>(&device, Default::default());
 
         Self {
             inner: VanillaDQNAgent::new(),
