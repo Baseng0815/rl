@@ -12,7 +12,6 @@ envs = gym.make_vec('CartPole-v1', num_envs=num_envs, vectorization_mode='sync',
 agent = rl.VanillaDQNAgentWrapper()
 
 # train
-
 obs, infos = envs.reset(seed=42)
 
 # for all environments

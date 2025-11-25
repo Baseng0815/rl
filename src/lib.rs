@@ -1,3 +1,6 @@
+#![recursion_limit = "256"]
+
+use burn::prelude::Backend;
 use fnv::FnvHashMap;
 use numpy::{
     IntoPyArray, PyArray1, PyArray2, PyArrayDyn, PyReadonlyArray1, PyReadonlyArray2,
@@ -12,9 +15,10 @@ type Action = i64;
 pub mod deep;
 pub mod environments;
 
-pub trait Agent {
+pub trait Agent<B: Backend> {
     fn update(
         &mut self,
+        device: &B::Device,
         obs: PyReadonlyArray2<'_, f32>,
         actions: PyReadonlyArray1<i64>,
         rewards: PyReadonlyArray1<f64>,
@@ -24,6 +28,7 @@ pub trait Agent {
 
     fn next_actions<'py>(
         &mut self,
+        device: &B::Device,
         py: Python<'py>,
         obs: PyReadonlyArray2<'_, f32>,
     ) -> PyResult<Bound<'py, PyArray1<i64>>>;
