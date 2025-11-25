@@ -1,0 +1,15 @@
+[package]
+name = "rl"
+version = "0.1.0"
+edition = "2024"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+[lib]
+name = "rl"
+crate-type = ["cdylib"]
+
+[dependencies]
+fnv = "1.0.7"
+numpy = "0.27.0"
+pyo3 = "0.27.0"
+rand = "0.9.2"
