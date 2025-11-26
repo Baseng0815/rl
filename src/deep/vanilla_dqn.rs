@@ -1,13 +1,22 @@
-use crate::Agent;
-use burn::{
-    backend::{wgpu::{self, graphics::OpenGl}, Wgpu}, prelude::Backend, tensor::{ops::FloatTensor, Float, Int, TensorData}, Tensor
+use std::sync::Mutex;
+
+use crate::{
+    Agent,
+    util::{numpy_1d_tensor_to_burn_tensor, numpy_2d_tensor_to_burn_tensor},
 };
+use burn::{
+    backend::{
+        wgpu::{self, graphics::OpenGl}, NdArray, Wgpu
+    }, config::Config, module::Module, nn::{loss::CrossEntropyLoss, Dropout, DropoutConfig, Gelu, Initializer, Linear, LinearConfig}, prelude::{Backend, ToElement}, tensor::{ops::FloatTensor, Float, Int, TensorData}, Tensor
+};
+use log::info;
 use numpy::{
     IntoPyArray, PyArray1, PyArray2, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2,
     PyUntypedArrayMethods,
     ndarray::{Array1, ArrayBase, ArrayViewD, Axis},
 };
 use pyo3::{pyclass, pymethods};
+use rand::{random_range, seq::IndexedRandom};
 
 #[derive(Debug)]
 struct Experience<B: Backend> {
@@ -17,16 +26,136 @@ struct Experience<B: Backend> {
     next_obs: Tensor<B, 2>,
 }
 
+#[derive(Module, Debug)]
+/// The Q network takes in a state representation and outputs a value estimation
+/// for every action that could be taken in that state.
+struct QNetwork<B: Backend> {
+    linear_in: Linear<B>,
+    linear_out: Linear<B>,
+    dropout: Dropout,
+    gelu: Gelu,
+}
+
+#[derive(Config, Debug)]
+struct QNetworkConfig {
+    input_size: usize,
+    hidden_size: usize,
+    output_size: usize,
+    #[config(default = "0.5")]
+    dropout: f64,
+}
+
+impl QNetworkConfig {
+    pub fn init<B: Backend>(&self, device: &B::Device) -> QNetwork<B> {
+        QNetwork {
+            linear_in: LinearConfig::new(self.input_size, self.hidden_size)
+                .with_initializer(Initializer::Zeros)
+                .init(device),
+            linear_out: LinearConfig::new(self.hidden_size, self.output_size)
+                .with_initializer(Initializer::Zeros)
+                .init(device),
+            dropout: DropoutConfig::new(self.dropout).init(),
+            gelu: Gelu::new(),
+        }
+    }
+}
+
+impl<B: Backend> QNetwork<B> {
+    pub fn forward(&self, input: Tensor<B, 2>) -> Tensor<B, 2> {
+        let x = self.linear_in.forward(input);
+        let x = self.gelu.forward(x);
+        let x = self.dropout.forward(x);
+        let x = self.linear_out.forward(x);
+
+        x
+    }
+}
+
 #[derive(Debug)]
 pub struct VanillaDQNAgent<B: Backend> {
-    // the DQN agent uses experience replay
+    /// After storing `experience_buffer_size` experiences, existing ones will be replaced
+    /// randomly.
+    experience_buffer_size: usize,
+    /// The same action will be repeated `action_hold` number of times to achieve a linear speedup.
+    action_hold: usize,
+    /// Rewards will be discounted by `discount_rate` for each step.
+    discount_rate: f32,
+    /// Oldest experiences will be deleted first if the buffer is full.
+    oldest_experience: usize,
+    /// `batch_size` experiences will be batched together for training.
+    batch_size: usize,
+    /// `epochs_per_step` training epochs will happen per environment step.
+    epochs_per_step: u64,
+
+    /// (SARS)-experiences will be stored here and selected uniformly for training.
     experience_buffer: Vec<Experience<B>>,
+    q_network_value: QNetwork<B>,
+    /// The target network will be used to generate Q-learning update targets and
+    /// will be periodically reinitialized with the current value network for
+    /// increased stability.
+    q_network_target: QNetwork<B>,
 }
 
 impl<B: Backend> VanillaDQNAgent<B> {
-    pub fn new() -> Self {
+    pub fn new(
+        device: &B::Device,
+        experience_buffer_size: usize,
+        action_hold: usize,
+        discount_rate: f32,
+        batch_size: usize,
+        epochs_per_step: u64,
+    ) -> Self {
+        // 4 observations, 2 actions
+        let q_network_config = QNetworkConfig::new(4, 512, 2);
+        let q_network_value = q_network_config.init(device);
+        let q_network_target = q_network_config.init(device);
+
         Self {
+            experience_buffer_size,
+            action_hold,
+            discount_rate,
+            oldest_experience: 0,
+            batch_size,
+            epochs_per_step,
             experience_buffer: Vec::new(),
+            q_network_value,
+            q_network_target,
+        }
+    }
+
+    fn train(&mut self) {
+        for epoch in 0..self.epochs_per_step {
+            let experience_batch = self
+                .experience_buffer
+                .choose_multiple(&mut rand::rng(), self.batch_size)
+                .collect::<Vec<_>>();
+
+            // batched state tensor: [batch, state]
+            let state_batch = experience_batch
+                .iter()
+                .map(|experience| experience.obs.clone())
+                .collect::<Vec<_>>();
+            let state_batch = Tensor::cat(state_batch, 0);
+
+            // batched reward tensor: [batch]
+            let reward_batch = experience_batch
+                .iter()
+                .map(|experience| experience.rewards.clone())
+                .collect::<Vec<_>>();
+            let reward_batch = Tensor::cat(reward_batch, 0);
+
+            // batched target q value tensor: [batch]
+            let target_q_value_batch = self
+                .q_network_target
+                .forward(state_batch)
+                .max_dim(1)
+                .squeeze();
+            let target_value_batch = reward_batch + target_q_value_batch;
+            let data = target_value_batch.to_data();
+            info!("{data:?}");
+
+            // let output = self.q_network.forward(input)
+            // let loss = CrossEntropyLoss::new(None, device);
         }
     }
 }
@@ -35,17 +164,32 @@ impl<B: Backend> Agent<B> for VanillaDQNAgent<B> {
     fn update(
         &mut self,
         device: &B::Device,
-        obs: numpy::PyReadonlyArray2<'_, f32>,
-        actions: numpy::PyReadonlyArray1<i64>,
-        rewards: numpy::PyReadonlyArray1<f64>,
-        terminates: numpy::PyReadonlyArray1<bool>,
-        next_obs: numpy::PyReadonlyArray2<'_, f32>,
+        obs: PyReadonlyArray2<'_, f32>,
+        actions: PyReadonlyArray1<i64>,
+        rewards: PyReadonlyArray1<f64>,
+        terminates: PyReadonlyArray1<bool>,
+        next_obs: PyReadonlyArray2<'_, f32>,
     ) -> pyo3::PyResult<()> {
-        let obs_data = obs.as_array().iter().copied().collect();
-        let obs_data = TensorData::new(obs_data, [obs.shape()[0], obs.shape()[1]]);
-        let obs_tensor = Tensor::<B, 2>::from_data(obs_data, device);
-        eprintln!("obs_tensor = {:#?}", obs_tensor);
-        // let shape = obs.shape().to_vec();
+        let obs: Tensor<B, _> = numpy_2d_tensor_to_burn_tensor(device, obs);
+        let actions: Tensor<B, _, Int> = numpy_1d_tensor_to_burn_tensor(device, actions);
+        let rewards: Tensor<B, _> = numpy_1d_tensor_to_burn_tensor(device, rewards);
+        let next_obs: Tensor<B, _> = numpy_2d_tensor_to_burn_tensor(device, next_obs);
+
+        let experience = Experience {
+            obs,
+            actions,
+            rewards,
+            next_obs,
+        };
+
+        if self.experience_buffer.len() < self.experience_buffer_size {
+            self.experience_buffer.push(experience);
+            info!("Experience buffer size: {}", self.experience_buffer.len());
+        } else {
+            self.experience_buffer[self.oldest_experience] = experience;
+            self.oldest_experience = (self.oldest_experience + 1) % self.experience_buffer_size;
+            self.train();
+        }
 
         Ok(())
     }
@@ -54,8 +198,8 @@ impl<B: Backend> Agent<B> for VanillaDQNAgent<B> {
         &mut self,
         device: &B::Device,
         py: pyo3::Python<'py>,
-        obs: numpy::PyReadonlyArray2<'_, f32>,
-    ) -> pyo3::PyResult<pyo3::Bound<'py, numpy::PyArray1<i64>>> {
+        obs: PyReadonlyArray2<'_, f32>,
+    ) -> pyo3::PyResult<pyo3::Bound<'py, PyArray1<i64>>> {
         let obs = obs.as_array();
         let actions = obs.axis_iter(Axis(0)).map(|axis| 0);
 
@@ -64,47 +208,64 @@ impl<B: Backend> Agent<B> for VanillaDQNAgent<B> {
     }
 }
 
-type MyBackend = Wgpu<f32, i32>;
+// type MyBackend = Wgpu<f32, i32>;
+type MyBackend = NdArray<f32, i32>;
 
 #[pyclass]
 pub struct VanillaDQNAgentWrapper
 where
     MyBackend: Backend,
 {
-    inner: VanillaDQNAgent<MyBackend>,
+    inner: Mutex<VanillaDQNAgent<MyBackend>>,
     device: <MyBackend as Backend>::Device,
 }
 
 #[pymethods]
 impl VanillaDQNAgentWrapper {
     #[new]
-    pub fn new() -> Self {
+    pub fn new(
+        experience_buffer_size: usize,
+        action_hold: usize,
+        discount_rate: f32,
+        batch_size: usize,
+        epochs_per_step: u64,
+    ) -> Self {
+        env_logger::init();
+
         let device = Default::default();
-        wgpu::init_setup::<OpenGl>(&device, Default::default());
+        // wgpu::init_setup::<OpenGl>(&device, Default::default());
 
         Self {
-            inner: VanillaDQNAgent::new(),
+            inner: Mutex::new(VanillaDQNAgent::new(
+                &device,
+                experience_buffer_size,
+                action_hold,
+                discount_rate,
+                batch_size,
+                epochs_per_step,
+            )),
             device,
         }
     }
 
     fn update(
         &mut self,
-        obs: numpy::PyReadonlyArray2<'_, f32>,
-        actions: numpy::PyReadonlyArray1<i64>,
-        rewards: numpy::PyReadonlyArray1<f64>,
-        terminates: numpy::PyReadonlyArray1<bool>,
-        next_obs: numpy::PyReadonlyArray2<'_, f32>,
+        obs: PyReadonlyArray2<'_, f32>,
+        actions: PyReadonlyArray1<i64>,
+        rewards: PyReadonlyArray1<f64>,
+        terminates: PyReadonlyArray1<bool>,
+        next_obs: PyReadonlyArray2<'_, f32>,
     ) -> pyo3::PyResult<()> {
-        self.inner
-            .update(&self.device, obs, actions, rewards, terminates, next_obs)
+        let mut inner = self.inner.lock().unwrap();
+        inner.update(&self.device, obs, actions, rewards, terminates, next_obs)
     }
 
     fn next_actions<'py>(
         &mut self,
         py: pyo3::Python<'py>,
-        obs: numpy::PyReadonlyArray2<'_, f32>,
-    ) -> pyo3::PyResult<pyo3::Bound<'py, numpy::PyArray1<i64>>> {
-        self.inner.next_actions(&self.device, py, obs)
+        obs: PyReadonlyArray2<'_, f32>,
+    ) -> pyo3::PyResult<pyo3::Bound<'py, PyArray1<i64>>> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.next_actions(&self.device, py, obs)
     }
 }

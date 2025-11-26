@@ -14,6 +14,7 @@ type Action = i64;
 
 pub mod deep;
 pub mod environments;
+pub mod util;
 
 pub trait Agent<B: Backend> {
     fn update(

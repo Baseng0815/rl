@@ -5,11 +5,18 @@ from tqdm import tqdm
 import rl
 import time
 
+experience_buffer_size = 1000
+action_hold = 1
+discount_rate = 0.95
+batch_size = 2
+epochs_per_step = 1
+
 num_envs = 1
 num_episodes = 100000
+
 envs = gym.make_vec('CartPole-v1', num_envs=num_envs, vectorization_mode='sync', render_mode=None)
 
-agent = rl.VanillaDQNAgentWrapper()
+agent = rl.VanillaDQNAgentWrapper(experience_buffer_size, action_hold, discount_rate, batch_size, epochs_per_step)
 
 # train
 obs, infos = envs.reset(seed=42)
