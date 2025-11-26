@@ -2,12 +2,29 @@ use std::sync::Mutex;
 
 use crate::{
     Agent,
-    util::{numpy_1d_tensor_to_burn_tensor, numpy_2d_tensor_to_burn_tensor},
+    util::{
+        burn_1d_tensor_to_numpy_tensor, numpy_1d_tensor_to_burn_tensor,
+        numpy_2d_tensor_to_burn_tensor,
+    },
 };
 use burn::{
+    Tensor,
     backend::{
-        wgpu::{self, graphics::OpenGl}, NdArray, Wgpu
-    }, config::Config, module::Module, nn::{loss::CrossEntropyLoss, Dropout, DropoutConfig, Gelu, Initializer, Linear, LinearConfig}, prelude::{Backend, ToElement}, tensor::{ops::FloatTensor, Float, Int, TensorData}, Tensor
+        Autodiff, NdArray, Wgpu,
+        wgpu::{self, graphics::OpenGl},
+    },
+    config::Config,
+    module::Module,
+    nn::{
+        Dropout, DropoutConfig, Gelu, Initializer, Linear, LinearConfig,
+        loss::{CrossEntropyLoss, MseLoss, Reduction},
+    },
+    optim::{
+        Adam, AdamConfig, GradientsParams, Optimizer, adaptor::OptimizerAdaptor,
+        decay::WeightDecayConfig,
+    },
+    prelude::{Backend, ToElement},
+    tensor::{Float, Int, TensorData, backend::AutodiffBackend, ops::FloatTensor},
 };
 use log::info;
 use numpy::{
@@ -16,7 +33,7 @@ use numpy::{
     ndarray::{Array1, ArrayBase, ArrayViewD, Axis},
 };
 use pyo3::{pyclass, pymethods};
-use rand::{random_range, seq::IndexedRandom};
+use rand::{random, random_range, seq::IndexedRandom};
 
 #[derive(Debug)]
 struct Experience<B: Backend> {
@@ -71,13 +88,14 @@ impl<B: Backend> QNetwork<B> {
     }
 }
 
-#[derive(Debug)]
-pub struct VanillaDQNAgent<B: Backend> {
+pub struct VanillaDQNAgent<B: AutodiffBackend> {
     /// After storing `experience_buffer_size` experiences, existing ones will be replaced
     /// randomly.
     experience_buffer_size: usize,
     /// The same action will be repeated `action_hold` number of times to achieve a linear speedup.
     action_hold: usize,
+    /// `epsilon` is the probability for a random action to be selected (epsilon-greedy).
+    epsilon: f32,
     /// Rewards will be discounted by `discount_rate` for each step.
     discount_rate: f32,
     /// Oldest experiences will be deleted first if the buffer is full.
@@ -86,6 +104,9 @@ pub struct VanillaDQNAgent<B: Backend> {
     batch_size: usize,
     /// `epochs_per_step` training epochs will happen per environment step.
     epochs_per_step: u64,
+    /// After `copy_period` training epochs, `q_network_value` will be copied to
+    /// `q_network_target`.
+    copy_period: u64,
 
     /// (SARS)-experiences will be stored here and selected uniformly for training.
     experience_buffer: Vec<Experience<B>>,
@@ -94,35 +115,52 @@ pub struct VanillaDQNAgent<B: Backend> {
     /// will be periodically reinitialized with the current value network for
     /// increased stability.
     q_network_target: QNetwork<B>,
+    optim: OptimizerAdaptor<Adam, QNetwork<B>, B>,
+    epoch_counter: u64,
 }
 
-impl<B: Backend> VanillaDQNAgent<B> {
+impl<B: AutodiffBackend> VanillaDQNAgent<B> {
     pub fn new(
         device: &B::Device,
         experience_buffer_size: usize,
         action_hold: usize,
+        epsilon: f32,
         discount_rate: f32,
         batch_size: usize,
         epochs_per_step: u64,
+        copy_period: u64,
     ) -> Self {
         // 4 observations, 2 actions
         let q_network_config = QNetworkConfig::new(4, 512, 2);
         let q_network_value = q_network_config.init(device);
         let q_network_target = q_network_config.init(device);
 
+        let optim = AdamConfig::new()
+            .with_epsilon(1e-8)
+            .with_beta_1(0.9)
+            .with_beta_2(0.999)
+            .with_weight_decay(Some(WeightDecayConfig::new(0.5)))
+            .init();
+
         Self {
             experience_buffer_size,
             action_hold,
+            epsilon,
             discount_rate,
             oldest_experience: 0,
             batch_size,
             epochs_per_step,
+            copy_period,
             experience_buffer: Vec::new(),
             q_network_value,
             q_network_target,
+            optim,
+            epoch_counter: 0,
         }
     }
+}
 
+impl<B: AutodiffBackend> VanillaDQNAgent<B> {
     fn train(&mut self) {
         for epoch in 0..self.epochs_per_step {
             let experience_batch = self
@@ -137,6 +175,13 @@ impl<B: Backend> VanillaDQNAgent<B> {
                 .collect::<Vec<_>>();
             let state_batch = Tensor::cat(state_batch, 0);
 
+            // batched state tensor: [batch, state]
+            let next_state_batch = experience_batch
+                .iter()
+                .map(|experience| experience.next_obs.clone())
+                .collect::<Vec<_>>();
+            let next_state_batch = Tensor::cat(next_state_batch, 0);
+
             // batched reward tensor: [batch]
             let reward_batch = experience_batch
                 .iter()
@@ -144,23 +189,58 @@ impl<B: Backend> VanillaDQNAgent<B> {
                 .collect::<Vec<_>>();
             let reward_batch = Tensor::cat(reward_batch, 0);
 
+            // batched action tensor: [batch]
+            let action_batch = experience_batch
+                .iter()
+                .map(|experience| experience.actions.clone())
+                .collect::<Vec<_>>();
+            let action_batch = Tensor::cat(action_batch, 0);
+
             // batched target q value tensor: [batch]
             let target_q_value_batch = self
                 .q_network_target
-                .forward(state_batch)
+                .forward(next_state_batch)
                 .max_dim(1)
-                .squeeze();
-            let target_value_batch = reward_batch + target_q_value_batch;
-            let data = target_value_batch.to_data();
-            info!("{data:?}");
+                .squeeze_dim(1);
+            let target_value_batch = target_q_value_batch + self.discount_rate * reward_batch;
 
-            // let output = self.q_network.forward(input)
-            // let loss = CrossEntropyLoss::new(None, device);
+            let predicted_value_batch = self.q_network_value.forward(state_batch);
+
+            // squeezy
+            let predicted_action_value_batch: Tensor<B, 1> = predicted_value_batch
+                .gather(1, action_batch.clone().unsqueeze_dim(1))
+                .squeeze_dim(1);
+
+            println!("target_value_batch:");
+            print_floats(target_value_batch.clone(), 0);
+            println!("predicted_value_batch:");
+            print_floats(predicted_action_value_batch.clone(), 0);
+
+            let loss = MseLoss::new().forward(
+                predicted_action_value_batch,
+                target_value_batch,
+                Reduction::Sum,
+            );
+
+            let scalar_loss = loss.clone().into_scalar().to_f32();
+            info!("scalar loss: {scalar_loss}");
+
+            let grads = loss.backward();
+            let grads = GradientsParams::from_grads(grads, &self.q_network_value);
+
+            let model = self.q_network_value.clone();
+            self.q_network_value = self.optim.step(0.001, model, grads);
+
+            self.epoch_counter += 1;
+            if self.epoch_counter == self.copy_period {
+                self.q_network_target = self.q_network_value.clone();
+                self.epoch_counter = 0;
+            }
         }
     }
 }
 
-impl<B: Backend> Agent<B> for VanillaDQNAgent<B> {
+impl<B: AutodiffBackend> Agent<B> for VanillaDQNAgent<B> {
     fn update(
         &mut self,
         device: &B::Device,
@@ -200,16 +280,31 @@ impl<B: Backend> Agent<B> for VanillaDQNAgent<B> {
         py: pyo3::Python<'py>,
         obs: PyReadonlyArray2<'_, f32>,
     ) -> pyo3::PyResult<pyo3::Bound<'py, PyArray1<i64>>> {
-        let obs = obs.as_array();
-        let actions = obs.axis_iter(Axis(0)).map(|axis| 0);
+        let actions = if random::<f32>() < self.epsilon {
+            let obs = obs.as_array();
+            let actions = obs
+                .axis_iter(Axis(0))
+                .map(|axis| random_range(0..=1))
+                .collect::<Vec<_>>();
 
-        let actions_array = Array1::from_iter(actions);
-        Ok(actions_array.into_pyarray(py))
+            let numpy_tensor = PyArray1::from_vec(py, actions);
+            numpy_tensor.reshape([obs.shape()[0]]).unwrap()
+        } else {
+            let obs = numpy_2d_tensor_to_burn_tensor(device, obs);
+            let value_estimates = self.q_network_value.forward(obs);
+            let actions = value_estimates.argmax(1).squeeze_dim(1);
+            // TODO convert tensor
+            let actions = actions.
+            burn_1d_tensor_to_numpy_tensor(device, py, actions)
+        };
+
+        Ok(actions)
     }
 }
 
 // type MyBackend = Wgpu<f32, i32>;
-type MyBackend = NdArray<f32, i32>;
+// type MyBackend = NdArray<f32, i32>;
+type MyBackend = Autodiff<NdArray<f32, i32>>;
 
 #[pyclass]
 pub struct VanillaDQNAgentWrapper
@@ -226,9 +321,11 @@ impl VanillaDQNAgentWrapper {
     pub fn new(
         experience_buffer_size: usize,
         action_hold: usize,
+        epsilon: f32,
         discount_rate: f32,
         batch_size: usize,
         epochs_per_step: u64,
+        copy_period: u64,
     ) -> Self {
         env_logger::init();
 
@@ -240,9 +337,11 @@ impl VanillaDQNAgentWrapper {
                 &device,
                 experience_buffer_size,
                 action_hold,
+                epsilon,
                 discount_rate,
                 batch_size,
                 epochs_per_step,
+                copy_period,
             )),
             device,
         }
@@ -268,4 +367,18 @@ impl VanillaDQNAgentWrapper {
         let mut inner = self.inner.lock().unwrap();
         inner.next_actions(&self.device, py, obs)
     }
+}
+
+fn print_dims<B: Backend, const D: usize>(tensor: Tensor<B, D>) {
+    let dims = tensor.dims();
+    println!("{dims:?}");
+}
+
+fn print_floats<B: Backend, const D: usize>(tensor: Tensor<B, D>, dim: usize) {
+    for tensor in tensor.iter_dim(dim) {
+        let scalar = tensor.into_scalar().to_f32();
+        print!("{scalar} ");
+    }
+
+    println!();
 }
