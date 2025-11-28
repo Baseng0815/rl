@@ -8,23 +8,13 @@ use crate::{
     },
 };
 use burn::{
-    Tensor,
     backend::{
-        Autodiff, NdArray, Wgpu,
-        wgpu::{self, graphics::OpenGl},
-    },
-    config::Config,
-    module::Module,
-    nn::{
-        Dropout, DropoutConfig, Gelu, Initializer, Linear, LinearConfig,
-        loss::{CrossEntropyLoss, MseLoss, Reduction},
-    },
-    optim::{
-        Adam, AdamConfig, GradientsParams, Optimizer, adaptor::OptimizerAdaptor,
-        decay::WeightDecayConfig,
-    },
-    prelude::{Backend, ToElement},
-    tensor::{Float, Int, TensorData, backend::AutodiffBackend, ops::FloatTensor},
+        wgpu::{self, graphics::OpenGl}, Autodiff, Cuda, NdArray, Wgpu
+    }, config::Config, module::Module, nn::{
+        loss::{CrossEntropyLoss, MseLoss, Reduction}, Dropout, DropoutConfig, Gelu, Initializer, Linear, LinearConfig
+    }, optim::{
+        adaptor::OptimizerAdaptor, decay::WeightDecayConfig, Adam, AdamConfig, GradientsParams, Optimizer
+    }, prelude::{Backend, ToElement}, tensor::{backend::AutodiffBackend, ops::FloatTensor, Float, Int, TensorData}, Tensor
 };
 use log::info;
 use numpy::{
@@ -41,6 +31,7 @@ struct Experience<B: Backend> {
     actions: Tensor<B, 1, Int>,
     rewards: Tensor<B, 1>,
     next_obs: Tensor<B, 2>,
+    terminates: Tensor<B, 1, Int>,
 }
 
 #[derive(Module, Debug)]
@@ -66,10 +57,16 @@ impl QNetworkConfig {
     pub fn init<B: Backend>(&self, device: &B::Device) -> QNetwork<B> {
         QNetwork {
             linear_in: LinearConfig::new(self.input_size, self.hidden_size)
-                .with_initializer(Initializer::Zeros)
+                .with_initializer(Initializer::Normal {
+                    mean: 0.0,
+                    std: 1.0,
+                })
                 .init(device),
             linear_out: LinearConfig::new(self.hidden_size, self.output_size)
-                .with_initializer(Initializer::Zeros)
+                .with_initializer(Initializer::Normal {
+                    mean: 0.0,
+                    std: 1.0,
+                })
                 .init(device),
             dropout: DropoutConfig::new(self.dropout).init(),
             gelu: Gelu::new(),
@@ -104,13 +101,13 @@ pub struct VanillaDQNAgent<B: AutodiffBackend> {
     batch_size: usize,
     /// `epochs_per_step` training epochs will happen per environment step.
     epochs_per_step: u64,
-    /// After `copy_period` training epochs, `q_network_value` will be copied to
+    /// After `copy_period` training epochs, `q_network_policy` will be copied to
     /// `q_network_target`.
     copy_period: u64,
 
     /// (SARS)-experiences will be stored here and selected uniformly for training.
     experience_buffer: Vec<Experience<B>>,
-    q_network_value: QNetwork<B>,
+    q_network_policy: QNetwork<B>,
     /// The target network will be used to generate Q-learning update targets and
     /// will be periodically reinitialized with the current value network for
     /// increased stability.
@@ -132,14 +129,13 @@ impl<B: AutodiffBackend> VanillaDQNAgent<B> {
     ) -> Self {
         // 4 observations, 2 actions
         let q_network_config = QNetworkConfig::new(4, 512, 2);
-        let q_network_value = q_network_config.init(device);
+        let q_network_policy = q_network_config.init(device);
         let q_network_target = q_network_config.init(device);
 
         let optim = AdamConfig::new()
             .with_epsilon(1e-8)
             .with_beta_1(0.9)
             .with_beta_2(0.999)
-            .with_weight_decay(Some(WeightDecayConfig::new(0.5)))
             .init();
 
         Self {
@@ -152,7 +148,7 @@ impl<B: AutodiffBackend> VanillaDQNAgent<B> {
             epochs_per_step,
             copy_period,
             experience_buffer: Vec::new(),
-            q_network_value,
+            q_network_policy,
             q_network_target,
             optim,
             epoch_counter: 0,
@@ -161,7 +157,7 @@ impl<B: AutodiffBackend> VanillaDQNAgent<B> {
 }
 
 impl<B: AutodiffBackend> VanillaDQNAgent<B> {
-    fn train(&mut self) {
+    fn train(&mut self, device: &B::Device) {
         for epoch in 0..self.epochs_per_step {
             let experience_batch = self
                 .experience_buffer
@@ -196,44 +192,51 @@ impl<B: AutodiffBackend> VanillaDQNAgent<B> {
                 .collect::<Vec<_>>();
             let action_batch = Tensor::cat(action_batch, 0);
 
-            // batched target q value tensor: [batch]
-            let target_q_value_batch = self
-                .q_network_target
-                .forward(next_state_batch)
-                .max_dim(1)
-                .squeeze_dim(1);
-            let target_value_batch = target_q_value_batch + self.discount_rate * reward_batch;
+            let terminates_batch = experience_batch
+                .iter()
+                .map(|experience| {
+                    let terminates = experience.terminates.clone().to_data().convert::<f32>();
+                    Tensor::ones([terminates.shape[0]], device)
+                        - Tensor::<B, 1, Float>::from_data(terminates, device)
+                })
+                .collect::<Vec<_>>();
+            let terminates_batch = Tensor::cat(terminates_batch, 0);
 
-            let predicted_value_batch = self.q_network_value.forward(state_batch);
+            // batched target q value tensor: [batch]
+            let next_state_value_batch = self.q_network_target.forward(next_state_batch.clone());
+            let next_state_value_batch = next_state_value_batch.max_dim(1).squeeze_dim(1);
+
+            let next_state_value_batch =
+                self.discount_rate * next_state_value_batch * terminates_batch;
+
+            let target_value_batch = reward_batch + next_state_value_batch;
 
             // squeezy
-            let predicted_action_value_batch: Tensor<B, 1> = predicted_value_batch
+            let policy_value_batch = self.q_network_policy.forward(state_batch);
+            let policy_value_batch: Tensor<B, 1> = policy_value_batch
                 .gather(1, action_batch.clone().unsqueeze_dim(1))
                 .squeeze_dim(1);
 
-            println!("target_value_batch:");
-            print_floats(target_value_batch.clone(), 0);
-            println!("predicted_value_batch:");
-            print_floats(predicted_action_value_batch.clone(), 0);
+            // println!("target_value_batch:");
+            // print_floats(target_value_batch.clone(), 0);
+            // println!("policy_value_batch:");
+            // print_floats(policy_value_batch.clone(), 0);
 
-            let loss = MseLoss::new().forward(
-                predicted_action_value_batch,
-                target_value_batch,
-                Reduction::Sum,
-            );
+            let loss =
+                MseLoss::new().forward(target_value_batch, policy_value_batch, Reduction::Sum);
 
             let scalar_loss = loss.clone().into_scalar().to_f32();
             info!("scalar loss: {scalar_loss}");
 
             let grads = loss.backward();
-            let grads = GradientsParams::from_grads(grads, &self.q_network_value);
+            let grads = GradientsParams::from_grads(grads, &self.q_network_policy);
 
-            let model = self.q_network_value.clone();
-            self.q_network_value = self.optim.step(0.001, model, grads);
+            let model = self.q_network_policy.clone();
+            self.q_network_policy = self.optim.step(0.001, model, grads);
 
             self.epoch_counter += 1;
             if self.epoch_counter == self.copy_period {
-                self.q_network_target = self.q_network_value.clone();
+                self.q_network_target = self.q_network_policy.clone();
                 self.epoch_counter = 0;
             }
         }
@@ -254,12 +257,14 @@ impl<B: AutodiffBackend> Agent<B> for VanillaDQNAgent<B> {
         let actions: Tensor<B, _, Int> = numpy_1d_tensor_to_burn_tensor(device, actions);
         let rewards: Tensor<B, _> = numpy_1d_tensor_to_burn_tensor(device, rewards);
         let next_obs: Tensor<B, _> = numpy_2d_tensor_to_burn_tensor(device, next_obs);
+        let terminates: Tensor<B, _, Int> = numpy_1d_tensor_to_burn_tensor(device, terminates);
 
         let experience = Experience {
             obs,
             actions,
             rewards,
             next_obs,
+            terminates,
         };
 
         if self.experience_buffer.len() < self.experience_buffer_size {
@@ -268,7 +273,7 @@ impl<B: AutodiffBackend> Agent<B> for VanillaDQNAgent<B> {
         } else {
             self.experience_buffer[self.oldest_experience] = experience;
             self.oldest_experience = (self.oldest_experience + 1) % self.experience_buffer_size;
-            self.train();
+            self.train(device);
         }
 
         Ok(())
@@ -291,10 +296,8 @@ impl<B: AutodiffBackend> Agent<B> for VanillaDQNAgent<B> {
             numpy_tensor.reshape([obs.shape()[0]]).unwrap()
         } else {
             let obs = numpy_2d_tensor_to_burn_tensor(device, obs);
-            let value_estimates = self.q_network_value.forward(obs);
+            let value_estimates = self.q_network_policy.forward(obs);
             let actions = value_estimates.argmax(1).squeeze_dim(1);
-            // TODO convert tensor
-            let actions = actions.
             burn_1d_tensor_to_numpy_tensor(device, py, actions)
         };
 
@@ -302,9 +305,9 @@ impl<B: AutodiffBackend> Agent<B> for VanillaDQNAgent<B> {
     }
 }
 
-// type MyBackend = Wgpu<f32, i32>;
-// type MyBackend = NdArray<f32, i32>;
-type MyBackend = Autodiff<NdArray<f32, i32>>;
+// type MyBackend = Autodiff<Wgpu<f32, i32>>;
+// type MyBackend = Autodiff<NdArray<f32, i32>>;
+type MyBackend = Autodiff<Cuda<f32, i32>>;
 
 #[pyclass]
 pub struct VanillaDQNAgentWrapper

@@ -44,7 +44,7 @@ pub fn burn_1d_tensor_to_numpy_tensor<
     burn_tensor: Tensor<B, 1, K>,
 ) -> pyo3::Bound<'py, PyArray1<T>> {
     let shape = burn_tensor.dims();
-    let data: Vec<T> = burn_tensor.into_data().into_vec().unwrap();
+    let data: Vec<T> = burn_tensor.into_data().convert::<T>().to_vec().unwrap();
 
     let numpy_tensor = PyArray1::from_vec(py, data);
     let numpy_tensor = numpy_tensor.reshape([shape[0]]).unwrap();

@@ -7,14 +7,14 @@ import time
 
 experience_buffer_size = 1000
 action_hold = 1
-epsilon = 0.1
-discount_rate = 0
-batch_size = 1
+epsilon = 0.05
+discount_rate = 0.99
+batch_size = 32
 epochs_per_step = 1
-copy_period = 1000
+copy_period = 100
 
 num_envs = 1
-num_episodes = 100000
+num_episodes = 10000
 
 envs = gym.make_vec('CartPole-v1', num_envs=num_envs, vectorization_mode='sync', render_mode=None)
 
@@ -37,7 +37,7 @@ while cum_episodes < num_episodes:
     cum_episodes += sum(terminates)
     cum_reward += sum(rewards)
     if prev_cum_episodes != cum_episodes:
-        print(f"Progress: {cum_episodes}/{num_episodes} episodes (avg. reward {cum_reward // cum_episodes})")
+        print(f"Progress: {cum_episodes}/{num_episodes} episodes ({cum_episodes/num_episodes*100}%, avg. reward {cum_reward // cum_episodes})")
 
     agent.update(obs, actions, rewards, terminates, next_obs)
     obs = next_obs

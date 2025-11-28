@@ -7,6 +7,7 @@ let
     wayland
     zlib
     stdenv.cc.cc
+    cudatoolkit
   ];
 in pkgs.mkShell {
   buildInputs = with pkgs; [
@@ -15,13 +16,15 @@ in pkgs.mkShell {
     rustup
     llvmPackages.bintools
     python3
+    cudatoolkit
 
     zlib
   ];
   shellHook = ''
     export PATH=$PATH:''${CARGO_HOME:-~/.cargo}/bin
     export PATH=$PATH:''${RUSTUP_HOME:-~/.rustup}/toolchains/$RUSTC_VERSION-x86_64-unknown-linux-gnu/bin/
+    export RUSTC_VERSION=overrides.toolchain.channel
+    export LD_LIBRARY_PATH="${libPath}"
+    export CUDA_PATH=${pkgs.cudatoolkit}
   '';
-  RUSTC_VERSION = overrides.toolchain.channel;
-  LD_LIBRARY_PATH = "${libPath}";
 }
